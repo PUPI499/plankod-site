@@ -19,6 +19,10 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
     respond(405, ['ok' => false, 'error' => 'method_not_allowed']);
 }
 
+if (($_SERVER['HTTP_SEC_FETCH_SITE'] ?? '') === 'cross-site') {
+    respond(403, ['ok' => false, 'error' => 'cross_site']);
+}
+
 $key = $_POST['submission_key'] ?? '';
 if (!is_string($key) || !preg_match('/^[a-f0-9]{32}$/D', $key)) respond(400, ['ok'=>false,'error'=>'invalid_key']);
 $claim = ($_POST['action'] ?? '') === 'claim_goal';
@@ -92,6 +96,30 @@ function persist($path, array $row) {
         fclose($dir);
     } finally { if ($tmp && is_file($tmp)) unlink($tmp); }
 }
+// Keep only recent timestamps in a fixed number of private, locked shards.
+function reserveContactAttempt($dir, $contact) {
+    $identity = strtolower(trim($contact));
+    if (preg_match('/^[+0-9() .-]+$/D', $identity)) {
+        $identity = preg_replace('/[^0-9]/', '', $identity);
+    }
+    $id = hash('sha256', $identity);
+    $path = $dir . '/form-limit-' . substr($id, 0, 2);
+    $lock = fopen($path . '.lock', 'c');
+    if (!$lock || !flock($lock, LOCK_EX)) throw new \RuntimeException('limit_lock');
+    try {
+        $now = time();
+        $entries = is_file($path) ? json_decode(file_get_contents($path), true, 8, JSON_THROW_ON_ERROR) : [];
+        foreach ($entries as $who => $times) {
+            $recent = array_values(array_filter($times, function ($t) use ($now) { return $t > $now - 600; }));
+            if ($recent) $entries[$who] = $recent;
+            else unset($entries[$who]);
+        }
+        if (count($entries[$id] ?? []) >= 8) return max(1, $entries[$id][0] + 600 - $now);
+        $entries[$id][] = $now;
+        persist($path, $entries);
+        return 0;
+    } finally { fclose($lock); }
+}
 try {
     $config = [];
     $configPath = dirname(__DIR__) . '/plankod-mail-config.php';
@@ -137,6 +165,11 @@ try {
         if ($row['status'] !== 'rejected') respond(503, ['ok'=>false,'error'=>'delivery_unknown','request_id'=>$requestId]);
     }
     if ($claim) respond(409, ['ok'=>false,'error'=>'not_queued']);
+    $retry = reserveContactAttempt($dir, $contact);
+    if ($retry > 0) {
+        header('Retry-After: ' . $retry);
+        respond(429, ['ok' => false, 'error' => 'too_many_requests']);
+    }
     if (!$row) {
         $requestId = strtoupper(bin2hex(random_bytes(6)));
         $row = ['id'=>$requestId,'hash'=>$digest,'client_id'=>$cid,'claimed'=>false];

@@ -12,7 +12,7 @@ function mail($to, $subject, $body, $headers, $params) {
     $valid = $to === 'info@plancod.ru'
         && $params === '-finfo@plancod.ru'
         && strpos($headers, 'From: =?UTF-8?B?') !== false
-        && strpos($headers, 'Reply-To: qa@example.invalid') !== false
+        && strpos($headers, 'Reply-To: ' . $_POST['contact']) !== false
         && strpos($headers, "\r\nBcc:") === false
         && strpos(base64_decode($body), 'Тестовая заявка') !== false
         && strpos($subject, '=?UTF-8?B?') === 0;
@@ -31,6 +31,7 @@ $cases = [
     'array' => [400, false, 0],
     'consent' => [400, false, 0],
     'injection' => [400, false, 0],
+    'cross_site' => [403, false, 0],
     'honeypot' => [400, false, 0],
     'long' => [400, false, 0],
     'fixed_recipient' => [200, true, 1],
@@ -57,16 +58,26 @@ if (!isset($argv[1])) {
         passthru(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($temp . '/www/check-contact.php') . ' ' . escapeshellarg($case), $code);
         if ($code !== 0) exit($code);
     }
-    echo "Mail handler: 16 tests passed, no real email sent.\n";
+    // Isolate this burst from the validation scenarios above.
+    for ($i = 0; $i < 9; $i++) {
+        $case = $i < 8 ? 'burst_ok' : 'burst_limited';
+        passthru(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($temp . '/www/check-contact.php') . ' ' . $case, $code);
+        if ($code !== 0) exit($code);
+    }
+    echo "Mail handler and burst limits passed, no real email sent.\n";
     exit;
 }
 
+$cases['burst_ok'] = [200, true, 1];
+$cases['burst_limited'] = [429, false, 0];
 $scenario = $argv[1];
 if (!isset($cases[$scenario])) exit(1);
 $mail_calls = 0;
 $_SERVER['REQUEST_METHOD'] = 'POST';
 $_POST = ['submission_key'=>bin2hex(random_bytes(16)), 'name' => 'Проверка', 'contact' => 'qa@example.invalid', 'message' => 'Тестовая заявка', 'consent' => '1', 'website' => ''];
+if ($scenario === 'cross_site') $_SERVER['HTTP_SEC_FETCH_SITE'] = 'cross-site';
 if ($scenario === 'method') $_SERVER['REQUEST_METHOD'] = 'GET';
+if (strpos($scenario, 'burst_') === 0) $_POST['contact'] = 'burst@example.invalid';
 if ($scenario === 'empty') $_POST = [];
 if ($scenario === 'array') $_POST['name'] = ['bad'];
 if ($scenario === 'consent') unset($_POST['consent']);
